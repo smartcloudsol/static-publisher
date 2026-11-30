@@ -2,6 +2,8 @@
 
 namespace SmartCloud\WPSuite\StaticPublisher;
 
+require_once __DIR__ . '/class-mcp-pro-configuration.php';
+
 final class JobAbilities
 {
     public const CATEGORY = 'smartcloud-static-publisher';
@@ -9,9 +11,14 @@ final class JobAbilities
     public const LIST_TARGETS_ABILITY = 'smartcloud-static-publisher/list-targets';
     public const LIST_CONTENT_SYNC_RULES_ABILITY = 'smartcloud-static-publisher/list-content-sync-rules';
     public const GET_JOB_STATUS_ABILITY = 'smartcloud-static-publisher/get-job-status';
+    public const GET_CONFIG_ABILITY = 'smartcloud-static-publisher/get-config';
+    public const UPDATE_CONFIG_ABILITY = 'smartcloud-static-publisher/update-config';
+    public const READ_PRO_ABILITY = 'smartcloud-static-publisher/read-pro-configuration';
+    public const WRITE_PRO_ABILITY = 'smartcloud-static-publisher/save-pro-configuration';
+    public const VERIFY_PUBLICATION_ABILITY = 'smartcloud-static-publisher/verify-publication';
     public const ABILITY = self::SCHEDULE_ABILITY;
 
-    public function __construct(private readonly Plugin $plugin)
+    public function __construct(private readonly Plugin $plugin, private readonly ?\SmartCloud\WPSuite\StaticPublisher\Admin\Admin $admin = null)
     {
     }
 
@@ -22,6 +29,7 @@ final class JobAbilities
         add_filter('smartcloud_agent_composer_mcp_ability_names', array($this, 'addComposerAbilities'));
         add_filter('smartcloud_agent_composer_mcp_visible_tools', array($this, 'filterComposerVisibleTools'), 20, 2);
         add_filter('smartcloud_agent_composer_mcp_authorize_tool', array($this, 'authorizeComposerTool'), 20, 4);
+        add_filter('smartcloud_agent_composer_mcp_external_ability_capability', array($this, 'composerCapability'), 20, 2);
     }
 
     public function registerCategory(): void
@@ -44,6 +52,369 @@ final class JobAbilities
         $this->registerTargetDiscoveryAbility();
         $this->registerRuleDiscoveryAbility();
         $this->registerJobStatusAbility();
+        $this->registerConfigAbility();
+        $this->registerConfigUpdateAbility();
+        $this->registerPublicationVerification();
+        $this->registerProtectedProRead();
+        $this->registerProtectedProWrite();
+    }
+
+    private function registerProtectedProRead(): void
+    {
+        wp_register_ability(self::READ_PRO_ABILITY, array(
+            'label' => __('Read publisher targets and schedules', 'smartcloud-static-publisher'),
+            'description' => __('Read the connected site’s saved Pro configuration and revision. AWS credential profiles and replacement values are excluded.', 'smartcloud-static-publisher'),
+            'category' => self::CATEGORY,
+            'input_schema' => array('type' => 'object', 'additionalProperties' => false),
+            'output_schema' => array('type' => 'object'),
+            'execute_callback' => array($this, 'readProConfiguration'),
+            'permission_callback' => array($this, 'canReadConfig'),
+            'meta' => array('show_in_rest' => false, 'mcp' => array('public' => false), 'annotations' => array('readonly' => true, 'destructive' => false, 'idempotent' => true)),
+        ));
+    }
+
+    public function readProConfiguration(array $input = array()): array|\WP_Error
+    {
+        if (!$this->canReadConfig()) {
+            return new \WP_Error('publisher_config_forbidden', __('Publishing configuration access is forbidden.', 'smartcloud-static-publisher'), array('status' => 403));
+        }
+        $remote = $this->loadProConfiguration();
+        if (is_wp_error($remote)) return $remote;
+        $revision = $remote['revision'];
+        $configuration = $remote['settings'];
+        $profiles = array();
+        foreach (array_slice((array) ($configuration->deploymentProfiles ?? array()), 0, 50, true) as $name => $profile) {
+            if (!is_string($name) || !preg_match('/^[A-Za-z0-9_.-]{1,96}$/D', $name) || !is_object($profile)) continue;
+            $origin = is_string($profile->targetOrigin ?? null) ? wp_parse_url($profile->targetOrigin) : null;
+            $cache = array();
+            foreach (array('htmlCacheControl', 'assetCacheControl') as $key) {
+                $value = $profile->s3->{$key} ?? null;
+                if (is_string($value) && preg_match('/^[A-Za-z0-9,= _-]{1,128}$/D', $value)) $cache[$key] = $value;
+            }
+            $profiles[] = array('name' => $name, 'origin' => is_array($origin) && ($origin['scheme'] ?? '') === 'https' &&
+                !empty($origin['host']) && !isset($origin['user']) && !isset($origin['pass']) ? 'https://' . $origin['host'] : null,
+                'storageConfigured' => !empty($profile->s3->bucket), 'distributionConfigured' => !empty($profile->cloudFront->distributionId),
+                'extraReplacementsCount' => count((array) ($profile->extraReplacements ?? array())), 'cache' => $cache);
+        }
+        $schedules = array();
+        foreach (array_slice((array) ($configuration->scheduler->rules ?? array()), 0, 50) as $rule) {
+            if (!is_object($rule)) continue;
+            $schedules[] = array('id' => sanitize_key((string) ($rule->id ?? '')), 'enabled' => !empty($rule->enabled),
+                'type' => sanitize_key((string) ($rule->command ?? $rule->type ?? '')),
+                'intervalMinutes' => is_int($rule->intervalMinutes ?? null) ? $rule->intervalMinutes : null,
+                'deploymentProfile' => sanitize_text_field((string) ($rule->deploymentProfile ?? '')));
+        }
+        return array('configured' => $revision > 0, 'revision' => $revision, 'profiles' => $profiles, 'schedules' => $schedules);
+    }
+
+    private function loadProConfiguration(): array|\WP_Error
+    {
+        $error = new \WP_Error('publisher_config_unavailable', __('Publisher Pro configuration is unavailable.', 'smartcloud-static-publisher'), array('status' => 503));
+        try {
+            $connection = \SmartCloud\WPSuite\Hub\BackendProfiles::settings();
+            if ($connection === null && BackendProfile::context() === null) {
+                $raw = get_option('smartcloud-wpsuite/site-settings', null) ?? get_option('hub-for-wpsuiteio/site-settings', array());
+                $connection = \SmartCloud\WPSuite\Hub\SiteSettings::fromArray(is_object($raw) ? get_object_vars($raw) : (array) $raw);
+            }
+        } catch (\Throwable) { return $error; }
+        if (!$connection || $connection->workspaceApiMode !== 'workspace' || !$connection->siteKey ||
+            !$connection->workspaceId || !$connection->siteId || !str_starts_with($connection->platformApiBaseUrl, 'https://')) return $error;
+        $relay = defined('WPSUITE_MCP_RELAY') ? WPSUITE_MCP_RELAY : array();
+        $site = $connection->workspaceId . '/' . $connection->siteId;
+        if ((isset($relay['site']) || !current_user_can('manage_options')) && ($relay['site'] ?? null) !== $site) return $error;
+        $endpoint = sprintf('%s/workspace/%s/site/%s/settings?pluginKey=publisher', rtrim($connection->platformApiBaseUrl, '/'),
+            rawurlencode($connection->workspaceId), rawurlencode($connection->siteId));
+        $response = wp_safe_remote_get($endpoint, array(
+            'headers' => array('X-Site-Key' => $connection->siteKey, 'Accept' => 'application/json'),
+            'timeout' => 4, 'redirection' => 0, 'limit_response_size' => 262144,
+        ));
+        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) return $error;
+        $payload = json_decode(wp_remote_retrieve_body($response));
+        if (($payload->site->workspaceId ?? null) !== $connection->workspaceId ||
+            ($payload->site->siteId ?? null) !== $connection->siteId || !property_exists($payload, 'configuration')) return $error;
+        $config = $payload->configuration;
+        if ($config !== null && (($config->workspaceId ?? null) !== $connection->workspaceId ||
+            ($config->siteId ?? null) !== $connection->siteId || ($config->pluginKey ?? null) !== 'publisher' ||
+            !is_int($config->revision ?? null) || $config->revision < 1 || !($config->settings instanceof \stdClass))) return $error;
+        return array('connection' => $connection, 'url' => $endpoint, 'revision' => $config->revision ?? 0,
+            'settings' => $config->settings ?? new \stdClass());
+    }
+
+    private function registerProtectedProWrite(): void
+    {
+        wp_register_ability(self::WRITE_PRO_ABILITY, array(
+            'label' => __('Save a Publisher profile or draft schedule', 'smartcloud-static-publisher'),
+            'description' => __('Create a profile from an existing destination, or save a disabled crawl, publish or content-sync rule. Read the current Pro revision first. WordPress admins activate schedules separately.', 'smartcloud-static-publisher'),
+            'category' => self::CATEGORY,
+            'input_schema' => McpProConfiguration::schema(),
+            'output_schema' => array('type' => 'object'),
+            'execute_callback' => array($this, 'saveProConfiguration'),
+            'permission_callback' => array($this, 'canWriteConfig'),
+            'meta' => array('show_in_rest' => false, 'mcp' => array('public' => false), 'annotations' => array('readonly' => false, 'destructive' => false, 'idempotent' => false)),
+        ));
+    }
+
+    public function saveProConfiguration(array $input): array|\WP_Error
+    {
+        if (!$this->canWriteConfig()) {
+            return new \WP_Error('publisher_config_forbidden', __('You cannot update publishing configuration.', 'smartcloud-static-publisher'), array('status' => 403));
+        }
+        $remote = $this->loadProConfiguration();
+        if (is_wp_error($remote)) return $remote;
+        if (($input['revision'] ?? null) !== $remote['revision']) {
+            return new \WP_Error('publisher_config_conflict', __('Read the current Pro configuration before saving.', 'smartcloud-static-publisher'), array('status' => 409));
+        }
+        $settings = McpProConfiguration::patch($remote['settings'], $input);
+        if (is_wp_error($settings)) return $settings;
+        $connection = $remote['connection'];
+        $response = wp_safe_remote_request($remote['url'], array(
+            'method' => 'PUT', 'headers' => array('X-Site-Key' => $connection->siteKey, 'Content-Type' => 'application/json'),
+            'body' => wp_json_encode(array('pluginKey' => 'publisher', 'expectedRevision' => $remote['revision'], 'settings' => $settings)),
+            'timeout' => 5, 'redirection' => 0, 'limit_response_size' => 262144,
+        ));
+        $status = is_wp_error($response) ? 0 : wp_remote_retrieve_response_code($response);
+        if ($status === 409 || $status === 412) {
+            return new \WP_Error('publisher_config_conflict', __('The Pro configuration changed before saving.', 'smartcloud-static-publisher'), array('status' => 409));
+        }
+        $saved = $status === 200 ? json_decode(wp_remote_retrieve_body($response))->configuration ?? null : null;
+        if (($saved->workspaceId ?? null) !== $connection->workspaceId || ($saved->siteId ?? null) !== $connection->siteId ||
+            ($saved->pluginKey ?? null) !== 'publisher' || ($saved->revision ?? null) !== $remote['revision'] + 1) {
+            return new \WP_Error('publisher_config_unavailable', __('The Pro configuration save could not be verified. Reload before retrying.', 'smartcloud-static-publisher'), array('status' => 503));
+        }
+        return array('revision' => $saved->revision, 'saved' => isset($input['rule']) ? 'disabled_rule' : 'profile', 'jobStarted' => false);
+    }
+
+    private function registerPublicationVerification(): void
+    {
+        wp_register_ability(self::VERIFY_PUBLICATION_ABILITY, array(
+            'label' => __('Check the published origin', 'smartcloud-static-publisher'),
+            'description' => __('Check up to five public paths on the saved base target. Returns HTTP status and optional ETag matches. No publishing job is started.', 'smartcloud-static-publisher'),
+            'category' => self::CATEGORY,
+            'input_schema' => array('type' => 'object', 'additionalProperties' => false, 'required' => array('revision', 'paths'), 'properties' => array(
+                'revision' => array('type' => 'string', 'pattern' => '^[a-f0-9]{64}$'),
+                'paths' => array('type' => 'array', 'minItems' => 1, 'maxItems' => 5, 'items' => array(
+                    'type' => 'object', 'additionalProperties' => false, 'required' => array('path'), 'properties' => array(
+                        'path' => array('type' => 'string', 'maxLength' => 200),
+                        'expected_etag' => array('type' => 'string', 'maxLength' => 128),
+                    ),
+                )),
+            )),
+            'output_schema' => array('type' => 'object'),
+            'execute_callback' => array($this, 'verifyPublication'),
+            'permission_callback' => array($this, 'canReadConfig'),
+            'meta' => array('show_in_rest' => false, 'mcp' => array('public' => false), 'annotations' => array('readonly' => true, 'destructive' => false, 'idempotent' => true)),
+        ));
+    }
+
+    public function verifyPublication(array $input): array|\WP_Error
+    {
+        if (!$this->canReadConfig()) {
+            return new \WP_Error('publisher_config_forbidden', __('Publishing configuration access is forbidden.', 'smartcloud-static-publisher'), array('status' => 403));
+        }
+        $saved = $this->getConfig();
+        if (($input['revision'] ?? null) !== $saved['revision']) {
+            return new \WP_Error('publisher_revision_conflict', __('Read the current publishing configuration first.', 'smartcloud-static-publisher'), array('status' => 409));
+        }
+        $origin = rtrim($saved['values']['targetOrigin'], '/');
+        $url = wp_parse_url($origin);
+        if (!is_array($url) || ($url['scheme'] ?? '') !== 'https' || empty($url['host']) || !empty($url['path']) || isset($url['port']) || !wp_http_validate_url($origin)) {
+            return new \WP_Error('publisher_origin_invalid', __('The saved base target requires a public HTTPS origin.', 'smartcloud-static-publisher'), array('status' => 422));
+        }
+        $paths = $input['paths'] ?? null;
+        if (!is_array($paths) || !array_is_list($paths) || count($paths) < 1 || count($paths) > 5 || array_diff(array_keys($input), array('revision', 'paths'))) {
+            return new \WP_Error('publisher_probe_invalid', __('Supply between one and five verification paths.', 'smartcloud-static-publisher'), array('status' => 400));
+        }
+        foreach ($paths as $entry) {
+            if (!is_array($entry) || !is_string($entry['path'] ?? null) || strlen($entry['path']) > 200 ||
+                !preg_match('#^/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]*/?$#D', $entry['path']) ||
+                preg_match('#(?:^|/)\.\.?(?:/|$)|//#', $entry['path']) ||
+                array_diff(array_keys($entry), array('path', 'expected_etag')) ||
+                (isset($entry['expected_etag']) && (!is_string($entry['expected_etag']) || !preg_match('/^(?:W\/)?"[!#-~]{1,120}"$/D', $entry['expected_etag'])))) {
+                return new \WP_Error('publisher_probe_invalid', __('Invalid verification path or ETag.', 'smartcloud-static-publisher'), array('status' => 400));
+            }
+        }
+        $results = array();
+        foreach ($paths as $entry) {
+            $response = wp_safe_remote_head($origin . $entry['path'], array('redirection' => 0, 'timeout' => 1, 'limit_response_size' => 1024));
+            $status = is_wp_error($response) ? null : (int) wp_remote_retrieve_response_code($response);
+            $etag = is_wp_error($response) ? '' : (string) wp_remote_retrieve_header($response, 'etag');
+            $results[] = array('path' => $entry['path'], 'status' => $status,
+                'reachable' => $status !== null && $status >= 200 && $status < 300,
+                'etag_match' => empty($entry['expected_etag']) || $etag === '' ? null : hash_equals($entry['expected_etag'], $etag));
+        }
+        return array('target' => 'default', 'revision' => $saved['revision'], 'results' => $results);
+    }
+
+    private function registerConfigUpdateAbility(): void
+    {
+        wp_register_ability(self::UPDATE_CONFIG_ABILITY, array(
+            'label' => __('Update Static Publisher configuration', 'smartcloud-static-publisher'),
+            'description' => __('Save link format, logging, render navigation timeout or no-JavaScript paths using the revision from get-config. Scheduling a job is a separate operation.', 'smartcloud-static-publisher'),
+            'category' => self::CATEGORY,
+            'input_schema' => array('type' => 'object', 'additionalProperties' => false, 'required' => array('revision', 'values'), 'properties' => array(
+                'revision' => array('type' => 'string', 'pattern' => '^[a-f0-9]{64}$'),
+                'values' => self::writableConfigSchema(),
+            )),
+            'output_schema' => array('type' => 'object', 'additionalProperties' => false, 'required' => array('revision', 'values'), 'properties' => array(
+                'revision' => array('type' => 'string'),
+                'values' => self::writableConfigSchema(),
+            )),
+            'execute_callback' => array($this, 'updateConfig'),
+            'permission_callback' => array($this, 'canWriteConfig'),
+            'meta' => array('show_in_rest' => false, 'mcp' => array('public' => false), 'annotations' => array('readonly' => false, 'destructive' => false, 'idempotent' => false)),
+        ));
+    }
+
+    public function canWriteConfig(mixed $input = null): bool
+    {
+        unset($input);
+        $actor = $this->composerActor();
+        return $this->operationAllowed($actor, 'write') ?? $this->isSiteBuilder($actor);
+    }
+
+    public function updateConfig(array $input): array|\WP_Error
+    {
+        if (!$this->canWriteConfig()) {
+            return new \WP_Error('publisher_config_forbidden', __('You cannot update publishing configuration.', 'smartcloud-static-publisher'), array('status' => 403));
+        }
+        if (array_diff(array_keys($input), array('revision', 'values')) || !is_string($input['revision'] ?? null)
+            || !preg_match('/^[a-f0-9]{64}$/D', $input['revision']) || !is_array($input['values'] ?? null)
+            || !self::validConfigPatch($input['values'])) {
+            return new \WP_Error('publisher_config_invalid', __('Supply supported publishing settings and the current revision.', 'smartcloud-static-publisher'), array('status' => 400));
+        }
+        if ($this->admin === null) {
+            return new \WP_Error('publisher_config_unavailable', __('Publishing configuration is unavailable.', 'smartcloud-static-publisher'), array('status' => 503));
+        }
+        return $this->admin->updateConfigForAbility($input['values'], $input['revision']);
+    }
+
+    private static function writableConfigSchema(): array
+    {
+        return array('type' => 'object', 'additionalProperties' => false, 'minProperties' => 1, 'properties' => array(
+            'urlRewriteMode' => array('type' => 'string', 'enum' => array('absolute', 'root-relative', 'relative')),
+            'logLevel' => array('type' => 'string', 'enum' => array('error', 'warn', 'info', 'debug')),
+            'verbose' => array('type' => 'boolean'),
+            'navigationTimeoutMs' => array('type' => 'integer', 'minimum' => 1000, 'maximum' => 120000),
+            'noJavaScriptRenderPathPrefixes' => array('type' => 'array', 'maxItems' => 25, 'uniqueItems' => true,
+                'items' => array('type' => 'string', 'maxLength' => 160, 'pattern' => '^/[A-Za-z0-9_./~-]+$')),
+        ));
+    }
+
+    public static function validConfigPatch(array $values): bool
+    {
+        if ($values === array()) {
+            return false;
+        }
+        foreach ($values as $name => $value) {
+            $valid = match ($name) {
+                'urlRewriteMode', 'logLevel' => in_array($value, self::writableConfigSchema()['properties'][$name]['enum'], true),
+                'verbose' => is_bool($value),
+                'navigationTimeoutMs' => is_int($value) && $value >= 1000 && $value <= 120000,
+                'noJavaScriptRenderPathPrefixes' => self::validRenderPathPrefixes($value),
+                default => false,
+            };
+            if (!$valid) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static function validRenderPathPrefixes(mixed $paths): bool
+    {
+        if (!is_array($paths) || !array_is_list($paths) || count($paths) > 25) {
+            return false;
+        }
+        foreach ($paths as $path) {
+            if (!is_string($path) || strlen($path) > 160 || !preg_match('~^/[A-Za-z0-9_./\x7e-]+$~D', $path)
+                || str_contains($path, '//') || preg_match('~(?:^|/)\.{1,2}(?:/|$)~D', $path)) {
+                return false;
+            }
+        }
+        return count(array_unique($paths)) === count($paths);
+    }
+
+    private function registerConfigAbility(): void
+    {
+        wp_register_ability(self::GET_CONFIG_ABILITY, array(
+            'label' => __('Get Static Publisher configuration', 'smartcloud-static-publisher'),
+            'description' => __('Read the supported publishing setup fields and its revision. Credentials and advanced settings are excluded.', 'smartcloud-static-publisher'),
+            'category' => self::CATEGORY,
+            'input_schema' => array('type' => 'object', 'additionalProperties' => false),
+            'output_schema' => array('type' => 'object', 'additionalProperties' => false, 'required' => array('revision', 'values'), 'properties' => array(
+                'revision' => array('type' => 'string'),
+                'values' => array('type' => 'object', 'additionalProperties' => false, 'properties' => array(
+                    'targetOrigin' => array('type' => 'string'), 'urlRewriteMode' => array('type' => 'string'),
+                    'logLevel' => array('type' => 'string'), 'verbose' => array('type' => 'boolean'), 'navigationTimeoutMs' => array('type' => 'integer'),
+                    'noJavaScriptRenderPathPrefixes' => array('type' => 'array', 'items' => array('type' => 'string')),
+                    'outputDir' => array('type' => 'string'), 'exporterDir' => array('type' => 'string'),
+                    'bucket' => array('type' => 'string'), 'prefix' => array('type' => 'string'), 'region' => array('type' => 'string'),
+                )),
+            )),
+            'execute_callback' => array($this, 'getConfig'),
+            'permission_callback' => array($this, 'canReadConfig'),
+            'meta' => array('show_in_rest' => false, 'mcp' => array('public' => false), 'annotations' => array('readonly' => true, 'destructive' => false, 'idempotent' => true)),
+        ));
+    }
+
+    public function getConfig(array $input = array()): array
+    {
+        unset($input);
+        $config = $this->plugin->getConfig();
+        $origin = (string) ($config['targetOrigin'] ?? '');
+        $parts = wp_parse_url($origin);
+        // Never disclose URL credentials, queries or fragments from legacy settings.
+        if ($origin !== '.' && (!is_array($parts) || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment']))) {
+            $origin = '';
+        }
+        $stored = get_option(BackendProfile::optionName('smartcloud_static_publisher_config'), null);
+        return array('revision' => hash_hmac('sha256', (string) wp_json_encode($stored), wp_salt('auth')), 'values' => array(
+            'targetOrigin' => $origin,
+            'urlRewriteMode' => (string) ($config['urlRewriteMode'] ?? ''),
+            'logLevel' => (string) ($config['logLevel'] ?? 'info'),
+            'verbose' => !empty($config['verbose']),
+            'navigationTimeoutMs' => (int) ($config['navigationTimeoutMs'] ?? 30000),
+            'noJavaScriptRenderPathPrefixes' => array_values($config['noJavaScriptRenderPathPrefixes'] ?? array()),
+            'outputDir' => (string) ($config['outputDir'] ?? ''),
+            'exporterDir' => (string) ($config['exporterDir'] ?? ''),
+            'bucket' => (string) ($config['s3']['bucket'] ?? ''),
+            'prefix' => (string) ($config['s3']['prefix'] ?? ''),
+            'region' => (string) ($config['s3']['region'] ?? ''),
+        ));
+    }
+
+    public function composerCapability(mixed $capability, string $name): mixed
+    {
+        if ($this->isConfigAbility($name)) {
+            return 'site_build';
+        }
+        return str_replace('/', '-', $name) === str_replace('/', '-', self::SCHEDULE_ABILITY) && $this->isSiteBuilder($this->composerActor())
+            ? 'site_build' : $capability;
+    }
+
+    private function isConfigAbility(string $name): bool
+    {
+        return in_array(self::composerAbilityName($name), array(self::GET_CONFIG_ABILITY, self::UPDATE_CONFIG_ABILITY,
+            self::VERIFY_PUBLICATION_ABILITY, self::READ_PRO_ABILITY, self::WRITE_PRO_ABILITY), true);
+    }
+
+    private function isSiteBuilder(mixed $actor): bool
+    {
+        return is_object($actor) && method_exists($actor, 'mode') && method_exists($actor, 'role') && method_exists($actor, 'scopes')
+            && (string) $actor->mode() !== 'OPEN' && (string) $actor->role() === 'site-builder'
+            && in_array('composer.site.build', (array) $actor->scopes(), true);
+    }
+
+    public function canReadConfig(mixed $input = null): bool
+    {
+        unset($input);
+        $actor = $this->composerActor();
+        return $this->operationAllowed($actor, 'read') ?? (current_user_can('manage_options') || $this->isSiteBuilder($actor));
+    }
+
+    private function operationAllowed(?object $actor, string $operation): ?bool
+    {
+        return $actor && method_exists($actor, 'allows_operation') ? $actor->allows_operation('static-publisher.' . $operation) : null;
     }
 
     private function registerScheduleAbility(): void
@@ -452,8 +823,15 @@ final class JobAbilities
         }
         $args = is_array($input) ? $input : array();
         $job = sanitize_text_field((string) ($args['job'] ?? ''));
+        $grant = $this->operationAllowed($actor, 'publish');
+        if ($grant !== null) {
+            return $grant && in_array($job, array('crawl', 'deploy', 'publish', 'content-sync'), true);
+        }
         if ((string) $actor->mode() === 'OPEN') {
             return in_array((string) $actor->role(), array('contributor', 'publisher'), true);
+        }
+        if ($this->isSiteBuilder($actor)) {
+            return in_array($job, array('crawl', 'deploy', 'publish', 'content-sync'), true);
         }
         if (in_array($job, array('publish', 'content-sync'), true)) {
             return (string) $actor->role() === 'publisher';
@@ -471,7 +849,7 @@ final class JobAbilities
         if ($actor === null) {
             return false;
         }
-        return (string) $actor->mode() === 'OPEN' || (string) $actor->role() === 'publisher';
+        return $this->operationAllowed($actor, 'read') ?? ((string) $actor->mode() === 'OPEN' || (string) $actor->role() === 'publisher' || $this->isSiteBuilder($actor));
     }
 
     public function canGetJobStatus(mixed $input = null): bool
@@ -493,12 +871,22 @@ final class JobAbilities
     public function addComposerAbilities(mixed $names): array
     {
         $abilityNames = is_array($names) ? $names : array();
-        array_push($abilityNames, self::SCHEDULE_ABILITY, self::LIST_TARGETS_ABILITY, self::LIST_CONTENT_SYNC_RULES_ABILITY, self::GET_JOB_STATUS_ABILITY);
+        array_push($abilityNames, self::SCHEDULE_ABILITY, self::LIST_TARGETS_ABILITY, self::LIST_CONTENT_SYNC_RULES_ABILITY, self::GET_JOB_STATUS_ABILITY, self::GET_CONFIG_ABILITY, self::UPDATE_CONFIG_ABILITY, self::VERIFY_PUBLICATION_ABILITY, self::READ_PRO_ABILITY, self::WRITE_PRO_ABILITY);
         return array_values(array_unique($abilityNames));
     }
 
     public function authorizeComposerTool(bool $authorized, string $toolName, mixed $args, mixed $actor): bool
     {
+        $toolName = self::composerAbilityName($toolName);
+        if (is_object($actor) && $this->operationAllowed($actor, 'read') !== null) {
+            if ($toolName === self::SCHEDULE_ABILITY) {
+                return $authorized && $this->canExecute($args);
+            }
+            return $authorized;
+        }
+        if ($this->isConfigAbility($toolName)) {
+            return $authorized && $this->isSiteBuilder($actor);
+        }
         $publisherAbilities = array(self::SCHEDULE_ABILITY, self::LIST_TARGETS_ABILITY, self::LIST_CONTENT_SYNC_RULES_ABILITY, self::GET_JOB_STATUS_ABILITY);
         if (!$authorized || !in_array($toolName, $publisherAbilities, true)) {
             return $authorized;
@@ -510,7 +898,7 @@ final class JobAbilities
             return true;
         }
         if (in_array($toolName, array(self::LIST_TARGETS_ABILITY, self::LIST_CONTENT_SYNC_RULES_ABILITY), true)) {
-            return (string) $actor->role() === 'publisher';
+            return (string) $actor->role() === 'publisher' || $this->isSiteBuilder($actor);
         }
         if ($toolName === self::GET_JOB_STATUS_ABILITY) {
             $jobId = is_array($args) ? sanitize_text_field((string) ($args['job_id'] ?? '')) : '';
@@ -518,6 +906,9 @@ final class JobAbilities
         }
         $input = is_array($args) ? $args : array();
         $job = sanitize_text_field((string) ($input['job'] ?? ''));
+        if ($this->isSiteBuilder($actor)) {
+            return in_array($job, array('crawl', 'deploy', 'publish', 'content-sync'), true);
+        }
         if (in_array($job, array('publish', 'content-sync'), true)) {
             return (string) $actor->role() === 'publisher';
         }
@@ -526,11 +917,14 @@ final class JobAbilities
 
     public function filterComposerVisibleTools(array $tools, mixed $actor): array
     {
+        if (is_object($actor) && $this->operationAllowed($actor, 'read') !== null) {
+            return $tools;
+        }
         if (
             is_object($actor)
             && method_exists($actor, 'mode')
             && method_exists($actor, 'role')
-            && ((string) $actor->mode() === 'OPEN' || (string) $actor->role() === 'publisher')
+            && ((string) $actor->mode() === 'OPEN' || (string) $actor->role() === 'publisher' || $this->isSiteBuilder($actor))
         ) {
             return $tools;
         }
@@ -547,6 +941,7 @@ final class JobAbilities
             } elseif (is_array($tool)) {
                 $name = (string) ($tool['name'] ?? '');
             }
+            $name = self::composerAbilityName($name);
             if (in_array($name, $publisherOnlyAbilities, true)) {
                 return false;
             }
@@ -554,10 +949,25 @@ final class JobAbilities
         }));
     }
 
+    private static function composerAbilityName(string $name): string
+    {
+        $mcpPrefix = self::CATEGORY . '-';
+        return str_starts_with($name, $mcpPrefix)
+            ? self::CATEGORY . '/' . substr($name, strlen($mcpPrefix))
+            : $name;
+    }
+
     private function actorCanReadJobStatus(object $actor, string $jobId): bool
     {
         if ($jobId === '') {
             return false;
+        }
+        $grant = $this->operationAllowed($actor, 'read');
+        if ($grant !== null) {
+            return $grant;
+        }
+        if ($this->isSiteBuilder($actor)) {
+            return true;
         }
         $status = $this->plugin->getJobStatus($jobId);
         $job = sanitize_text_field((string) ($status['job'] ?? ''));
@@ -584,6 +994,8 @@ final class JobAbilities
     {
         $paths = $this->plugin->getRuntimePaths();
         $snapshot = $this->plugin->readJsonFile((string) ($paths['contentSyncActiveRules'] ?? ''));
+        $snapshotHash = $snapshot['identity']['configSha256'] ?? null;
+        $configPath = (string) ($paths['config'] ?? '');
         if (
             !is_array($snapshot)
             || (int) ($snapshot['contractVersion'] ?? 0) !== 1
@@ -591,6 +1003,8 @@ final class JobAbilities
             || sanitize_text_field((string) ($snapshot['evaluatedAt'] ?? '')) === ''
             || !array_key_exists($requiredField, $snapshot)
             || !is_array($snapshot[$requiredField])
+            || ($snapshotHash !== null && (!is_string($snapshotHash) || !is_readable($configPath)
+                || hash_file('sha256', $configPath) !== $snapshotHash))
         ) {
             return new \WP_Error(
                 'publisher_discovery_snapshot_unavailable',

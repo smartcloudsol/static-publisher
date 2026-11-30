@@ -3,6 +3,16 @@
 declare(strict_types=1);
 
 namespace {
+    function __(string $message, string $domain): string
+    {
+        return $message;
+    }
+
+    final class WP_Error
+    {
+        public function __construct(public string $code, string $message, array $data) {}
+    }
+
     function sanitize_text_field(string $value): string
     {
         return trim(strip_tags($value));
@@ -20,15 +30,62 @@ namespace {
 namespace SmartCloud\WPSuite\StaticPublisher {
     require_once dirname(__DIR__) . '/includes/class-job-abilities.php';
 
+    final class Plugin
+    {
+        public function __construct(private string $config, private array $snapshot) {}
+        public function getRuntimePaths(): array { return ['config' => $this->config, 'contentSyncActiveRules' => 'fixture']; }
+        public function readJsonFile(string $path): array { return $this->snapshot; }
+    }
+
     $reflection = new \ReflectionClass(JobAbilities::class);
     /** @var JobAbilities $abilities */
     $abilities = $reflection->newInstanceWithoutConstructor();
+
+    $runtimeConfig = tempnam(sys_get_temp_dir(), 'publisher-discovery-');
+    try {
+        file_put_contents($runtimeConfig, '{"version":1}');
+        $snapshot = [
+            'contractVersion' => 1, 'discoveryReady' => true, 'evaluatedAt' => '2026-11-29T20:00:00Z',
+            'targets' => [], 'rules' => [], 'identity' => ['configSha256' => hash_file('sha256', $runtimeConfig)],
+        ];
+        $readDiscovery = $reflection->getMethod('readDiscoverySnapshot');
+        $discovery = new JobAbilities(new Plugin($runtimeConfig, $snapshot));
+        \job_ability_expect($readDiscovery->invoke($discovery, 'targets') === $snapshot, 'Discovery must accept the verified runtime configuration.');
+        file_put_contents($runtimeConfig, '{"version":2}');
+        $stale = $readDiscovery->invoke($discovery, 'rules');
+        \job_ability_expect($stale instanceof \WP_Error && $stale->code === 'publisher_discovery_snapshot_unavailable', 'Discovery must reject a snapshot from the previous runtime configuration.');
+    } finally {
+        unlink($runtimeConfig);
+    }
 
     $actor = static fn(string $mode, string $role): object => new class($mode, $role) {
         public function __construct(private string $mode, private string $role) {}
         public function mode(): string { return $this->mode; }
         public function role(): string { return $this->role; }
     };
+
+    $builder = static fn(string $mode, array $scopes): object => new class($mode, $scopes) {
+        public function __construct(private string $mode, private array $scopes) {}
+        public function mode(): string { return $this->mode; }
+        public function role(): string { return 'site-builder'; }
+        public function scopes(): array { return $this->scopes; }
+    };
+    \job_ability_expect($abilities->composerCapability(null, JobAbilities::GET_CONFIG_ABILITY) === 'site_build', 'Configuration must use the Composer site-build policy.');
+    \job_ability_expect($abilities->composerCapability(null, JobAbilities::UPDATE_CONFIG_ABILITY) === 'site_build', 'Configuration updates must use the Composer site-build policy.');
+    \job_ability_expect(JobAbilities::validConfigPatch(['noJavaScriptRenderPathPrefixes' => ['/handbook/', '/~author']]), 'The Publisher can save bounded local render paths.');
+    foreach ([['//other.example/path'], ['/one/../two'], ['re:^/path'], ['/same', '/same']] as $paths) {
+        \job_ability_expect(!JobAbilities::validConfigPatch(['noJavaScriptRenderPathPrefixes' => $paths]), 'Publisher must reject invalid render prefixes.');
+    }
+    \job_ability_expect(!$abilities->authorizeComposerTool(false, JobAbilities::UPDATE_CONFIG_ABILITY, array(), $builder('PROTECTED', array('composer.site.build'))), 'Configuration writes must respect Composer policy denial.');
+    \job_ability_expect(!$abilities->authorizeComposerTool(true, JobAbilities::UPDATE_CONFIG_ABILITY, array(), $builder('PROTECTED', array())), 'Configuration writes require the site-build scope.');
+    \job_ability_expect($abilities->composerCapability(null, 'smartcloud-static-publisher-get-config') === 'site_build', 'MCP Adapter tool names must use the same site-build policy.');
+    \job_ability_expect($abilities->authorizeComposerTool(true, JobAbilities::GET_CONFIG_ABILITY, array(), $builder('PROTECTED', array('composer.site.build'))), 'Scoped site builders can read configuration.');
+    \job_ability_expect(!$abilities->authorizeComposerTool(false, JobAbilities::GET_CONFIG_ABILITY, array(), $builder('PROTECTED', array('composer.site.build'))), 'Provider must not override Composer policy denial.');
+    \job_ability_expect(!$abilities->authorizeComposerTool(true, JobAbilities::GET_CONFIG_ABILITY, array(), $builder('PROTECTED', array())), 'A role alone cannot read configuration.');
+    \job_ability_expect(!$abilities->authorizeComposerTool(true, JobAbilities::GET_CONFIG_ABILITY, array(), $builder('OPEN', array('composer.site.build'))), 'Open mode cannot read configuration.');
+    \job_ability_expect(!$abilities->authorizeComposerTool(true, 'smartcloud-static-publisher-get-config', array(), $builder('PROTECTED', array())), 'The MCP spelling cannot bypass scope enforcement.');
+    \job_ability_expect(!$abilities->authorizeComposerTool(true, 'smartcloud-static-publisher-list-targets', array(), $actor('PROTECTED', 'reader')), 'The MCP spelling cannot bypass the Publisher target policy.');
+    \job_ability_expect($abilities->filterComposerVisibleTools(array(array('name' => 'smartcloud-static-publisher-get-job-status')), $actor('PROTECTED', 'reader')) === array(), 'Reader discovery must hide the MCP job-status tool.');
 
     foreach (array('crawl', 'deploy') as $job) {
         \job_ability_expect(

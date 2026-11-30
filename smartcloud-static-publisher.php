@@ -5,7 +5,7 @@
  * Description:       Static export admin for WP Suite Static Publisher. Generates runtime config, queues export jobs, and shows exporter logs.
  * Requires at least: 6.9
  * Requires PHP:      8.1
- * Version:           1.2.16
+ * Version:           1.2.17
  * Author:            Smart Cloud Solutions Inc.
  * Author URI:        https://smart-cloud-solutions.com
  * License:           MIT
@@ -32,7 +32,7 @@ if (version_compare(PHP_VERSION, '8.1', '<')) {
     );
 }
 
-const VERSION = '1.2.16';
+const VERSION = '1.2.17';
 require_once __DIR__ . '/includes/class-backend-profile.php';
 
 final class Plugin
@@ -145,7 +145,7 @@ final class Plugin
             $this->contentChangeJournal = new ContentChangeJournal($this);
         }
         if (class_exists('\SmartCloud\WPSuite\StaticPublisher\JobAbilities')) {
-            $this->jobAbilities = new JobAbilities($this);
+            $this->jobAbilities = new JobAbilities($this, $this->admin);
         }
     }
 

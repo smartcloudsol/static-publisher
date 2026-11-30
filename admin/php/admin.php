@@ -550,6 +550,57 @@ var WpSuite = (typeof globalThis !== "undefined" ? globalThis : window).WpSuite;
         }
     }
 
+    /** Narrow ability entry point; authorization and revision are checked again before persistence. */
+    public function updateConfigForAbility(array $values, string $revision): array|\WP_Error
+    {
+        if (!(new \SmartCloud\WPSuite\StaticPublisher\JobAbilities($this->plugin))->canWriteConfig()) {
+            return new \WP_Error('publisher_config_forbidden', __('You cannot update publishing configuration.', 'smartcloud-static-publisher'), array('status' => 403));
+        }
+        if (!\SmartCloud\WPSuite\StaticPublisher\JobAbilities::validConfigPatch($values) || !preg_match('/^[a-f0-9]{64}$/D', $revision)) {
+            return new \WP_Error('publisher_config_invalid', __('Invalid publishing configuration.', 'smartcloud-static-publisher'), array('status' => 400));
+        }
+        $stage = 'lock';
+        try {
+            return $this->plugin->withQueueMutationLock(function () use ($values, $revision, &$stage) {
+                $option = \SmartCloud\WPSuite\StaticPublisher\BackendProfile::optionName(self::OPTION_KEY);
+                // A request may have read the old value while waiting for the lock.
+                wp_cache_delete($option, 'options');
+                wp_cache_delete('alloptions', 'options');
+                wp_cache_delete('notoptions', 'options');
+                $stored = get_option($option, null);
+                $currentRevision = hash_hmac('sha256', (string) wp_json_encode($stored), wp_salt('auth'));
+                if (!hash_equals($currentRevision, $revision)) {
+                    return new \WP_Error('publisher_config_conflict', __('Publishing settings changed. Read them again before saving.', 'smartcloud-static-publisher'), array('status' => 409));
+                }
+                if (!is_array($stored)) {
+                    return new \WP_Error('publisher_config_setup_required', __('Save the publishing setup before applying changes.', 'smartcloud-static-publisher'), array('status' => 409));
+                }
+                $expected = array_replace($stored, $values);
+                if ($expected !== $stored) {
+                    $candidate = array_replace($this->plugin->getConfig(), $values);
+                    // Refuse legacy or unknown settings that native sanitization would otherwise rewrite.
+                    $sanitized = $this->plugin->stripRuntimeOnlyConfigFromWpStorage($this->plugin->sanitizeConfig($candidate));
+                    if ($sanitized !== $expected) {
+                        return new \WP_Error('publisher_config_requires_native_save', __('Save the existing publishing setup in WordPress before applying changes.', 'smartcloud-static-publisher'), array('status' => 409));
+                    }
+                    $response = $this->persistConfigLocked($candidate, $stage);
+                    if ($response->get_status() !== 200) {
+                        return new \WP_Error('publisher_config_save_failed', __('Publishing settings could not be saved.', 'smartcloud-static-publisher'), array('status' => $response->get_status()));
+                    }
+                }
+                $saved = get_option($option, null);
+                if (!is_array($saved) || array_replace($saved, $values) !== $saved) {
+                    return new \WP_Error('publisher_config_save_failed', __('Publishing settings could not be verified.', 'smartcloud-static-publisher'), array('status' => 500));
+                }
+                return array('revision' => hash_hmac('sha256', (string) wp_json_encode($saved), wp_salt('auth')), 'values' => $values);
+            });
+        } catch (\Throwable $error) {
+            $response = $this->saveFailureResponse($error, $stage);
+            $data = $response->get_data();
+            return new \WP_Error((string) ($data['code'] ?? 'publisher_config_save_failed'), (string) ($data['message'] ?? __('Publishing settings could not be saved.', 'smartcloud-static-publisher')), array('status' => $response->get_status()));
+        }
+    }
+
     private function saveConfigLocked(WP_REST_Request $request, ?string &$stage = null): WP_REST_Response
     {
         $payload = $request->get_json_params();
