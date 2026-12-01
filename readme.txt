@@ -4,7 +4,7 @@ Tags: static site, playwright, s3, cloudfront, export
 Requires at least: 6.9
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.2.17
+Stable tag: 1.2.18
 License: MIT
 License URI: https://mit-license.org/
 Text Domain: smartcloud-static-publisher
@@ -525,6 +525,11 @@ SmartCloud Static Publisher is shipped to WordPress.org as a pre-built distribut
 Build steps and development notes are documented in the repository README.
 
 == Changelog ==
+
+= 1.2.18 =
+* Restart an interrupted configuration rebuild from publishing controls using the latest saved settings.
+* Show recovery status for the current backend profile and require a fresh confirmation, an idle queue and a compatible exporter.
+* Preserve rebuild backups and deployment protection until a new full rebuild succeeds. Requires Exporter 1.3.4 or newer for recovery.
 
 = 1.2.17 =
 * Add granular MCP permissions for settings and publishing jobs.

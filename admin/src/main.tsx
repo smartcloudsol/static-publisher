@@ -1,3 +1,4 @@
+import ConfigRebuildRecovery from "./ConfigRebuildRecovery";
 import {
   ActionIcon,
   Alert,
@@ -1955,6 +1956,7 @@ export default function Main({ store }: MainProps) {
   const boot = useMemo(() => getBoot(), []);
   const unifiedProduct = !!document.querySelector('#wpsuite-product-details[data-wpsuite-product="static-publishing"]');
   const [launchOpen, setLaunchOpen] = useState(false);
+  const [rebuildRequired, setRebuildRequired] = useState(false);
   const [launchState, setLaunchState] = useState<StateResponse | null>(null);
   const [launchLoading, setLaunchLoading] = useState(false);
   const [launchError, setLaunchError] = useState("");
@@ -3266,6 +3268,7 @@ export default function Main({ store }: MainProps) {
     : "";
   const canQueueJobs =
     hasSavedConfig &&
+    (!rebuildRequired || command === "invalidate") &&
     (command !== "url" || parseUrlJobLines(singleUrl).length > 0) &&
     (command !== "content-sync" ||
       (hasIncrementalAccess && selectedQueueContentSyncRule !== ""));
@@ -3619,6 +3622,7 @@ export default function Main({ store }: MainProps) {
   };
 
   const queueJob = async () => {
+    if (rebuildRequired && command !== "invalidate") return;
     if (!hasSavedConfig) {
       notifications.show({
         title: __("Configuration required", TEXT_DOMAIN),
@@ -3855,9 +3859,10 @@ export default function Main({ store }: MainProps) {
         } : null}
         configured={!!launchState && inferHasSavedConfig(launchState.config, launchState)}
         loading={launchLoading} loadError={launchError}
-        pro={hasIncrementalAccess} onQueue={queueCompactJob}
+        pro={hasIncrementalAccess} onQueue={queueCompactJob} rebuildRequired={rebuildRequired}
         onAssetHelp={() => openInfo("job-refresh-assets")}
-        onUrlHelp={() => openInfo("job-url-path")} />
+        onUrlHelp={() => openInfo("job-url-path")}
+        recovery={boot && <ConfigRebuildRecovery active={launchOpen} onRequiredChange={setRebuildRequired} request={(path, init) => restRequest(boot, path, init)} onHelp={() => openInfo("job-config-rebuild")} onQueued={() => { closeLaunch(); void loadState({ syncConfig: false, refreshSelectedLog: true }); }} />} />
       <DocSidebar
         opened={docOpened}
         close={closeDoc}
@@ -5314,6 +5319,7 @@ export default function Main({ store }: MainProps) {
 
                     {mainSection === "jobs" && (
                       <>
+                        {boot && <ConfigRebuildRecovery onRequiredChange={setRebuildRequired} request={(path, init) => restRequest(boot, path, init)} onHelp={() => openInfo("job-config-rebuild")} onQueued={() => { void loadState({ syncConfig: false, refreshSelectedLog: true }); }} />}
                         <Card withBorder shadow="sm" radius="md" padding="lg">
                           <Group mb="sm" gap="xs">
                             <IconPlayerPlay size={18} />

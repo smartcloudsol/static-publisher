@@ -287,7 +287,9 @@ async function openFixture(
       return route.fulfill({ contentType: "text/css", body: css });
     const config = await page.evaluate(state => state ? (window.fixtureStateConfig ?? window.fixtureConfig) : window.fixtureConfig, path === "/publisher/state");
     let json;
-    if (path === "/publisher/jobs" && route.request().method() === "POST") {
+    if (path === "/publisher/configuration-rebuild") {
+      return route.fulfill({ json: navigation.rebuildPreview ?? { required: false, canRestart: false, reason: "", profile: null } });
+    } else if (path === "/publisher/jobs" && route.request().method() === "POST") {
       queuedJobs.push(route.request().postDataJSON());
       if (navigation.rejectJobs) return route.fulfill({ status: 409, json: { message: "Runner baseline needs refresh." } });
       json = { message: "queued" };
@@ -402,6 +404,19 @@ async function choose(page, label, value) {
 }
 
 try {
+  await test("rebuild safeguard blocks ordinary jobs in both views", async () => {
+    const { page, queuedJobs } = await openFixture({ width: 1280, height: 1000 }, false, null, null, null, null, { rebuildPreview: { required: true, canRestart: true, reason: "Interrupted", profile: { id: "dev", bindingRevision: 3 }, confirmationToken: "token" } });
+    try {
+      await page.getByText("Interrupted").first().waitFor();
+      assert.equal(await page.getByRole("button", { name: "Queue Job", exact: true }).isDisabled(), true);
+      await page.evaluate(() => window.dispatchEvent(new Event("wpsuite-publisher-launch")));
+      const dialog = page.getByRole("dialog", { name: "Publish site" });
+      await dialog.getByText("Interrupted").waitFor();
+      assert.equal(await dialog.getByRole("button", { name: "Queue publishing job" }).isDisabled(), true);
+      assert.equal(await dialog.getByRole("button", { name: "Restart full publish" }).isEnabled(), true);
+      assert.deepEqual(queuedJobs, []);
+    } finally { await closeFixture(page); }
+  });
   for (const width of [1280, 390]) {
     await test(`targeted asset refresh controls in dialog and job queue (${width}px)`, async () => {
       const { page, errors, queuedJobs } = await openFixture({ width, height: 1000 });

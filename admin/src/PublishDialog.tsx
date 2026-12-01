@@ -1,6 +1,6 @@
 import { Alert, Button, Group, Modal, Select, Stack, Text, TextInput } from "@mantine/core";
 import { __ } from "@wordpress/i18n";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import TargetedAssetOptions from "./TargetedAssetOptions";
 import UrlJobInput from "./UrlJobInput";
 import { parseUrlJobLines, urlJobFields } from "./url-job-input";
@@ -34,10 +34,12 @@ type Props = {
   onQueue: (request: PublishRequest) => Promise<void>;
   onAssetHelp?: () => void;
   onUrlHelp?: () => void;
+  recovery?: ReactNode;
+  rebuildRequired?: boolean;
 };
 
 /** These are launch options only. Saving a job never changes publisher configuration. */
-export default function PublishDialog({ opened, onClose, config, configured, pro, loading, loadError, onQueue, onAssetHelp, onUrlHelp }: Props) {
+export default function PublishDialog({ opened, onClose, config, configured, pro, loading, loadError, onQueue, onAssetHelp, onUrlHelp, recovery, rebuildRequired = false }: Props) {
   const [command, setCommand] = useState<Command>("publish");
   const [crawlMode, setCrawlMode] = useState<"full" | "incremental">("full");
   const [target, setTarget] = useState(DEFAULT_TARGET);
@@ -59,7 +61,7 @@ export default function PublishDialog({ opened, onClose, config, configured, pro
     item.command === "content-sync" && item.enabled !== false &&
     (item.deploymentProfile || "") === explicitTarget) : [];
   const validRule = rules.some(item => item.id === rule);
-  const unavailable = loading || !!loadError || !config || !configured || missingTarget ||
+  const unavailable = (rebuildRequired && command !== "invalidate") || loading || !!loadError || !config || !configured || missingTarget ||
     (deploys && explicitTarget !== "" && !pro) ||
     (crawls && crawlMode === "incremental" && !pro) ||
     (command === "content-sync" && (!pro || !validRule)) ||
@@ -84,6 +86,7 @@ export default function PublishDialog({ opened, onClose, config, configured, pro
   return <Modal opened={opened} onClose={close} title={__("Publish site", DOMAIN)} centered size="lg" zIndex={100001}
     closeOnClickOutside={!pending} closeOnEscape={!pending} withCloseButton={!pending}>
     <Stack gap="md">
+      {recovery}
       <Text size="sm" c="dimmed">{__("Choose this run's options. Your saved publishing settings stay unchanged.", DOMAIN)}</Text>
       {loading && <Text role="status">{__("Loading current publishing settings…", DOMAIN)}</Text>}
       {loadError && <Alert color="red" role="alert">{loadError}</Alert>}

@@ -5,7 +5,7 @@
  * Description:       Static export admin for WP Suite Static Publisher. Generates runtime config, queues export jobs, and shows exporter logs.
  * Requires at least: 6.9
  * Requires PHP:      8.1
- * Version:           1.2.17
+ * Version:           1.2.18
  * Author:            Smart Cloud Solutions Inc.
  * Author URI:        https://smart-cloud-solutions.com
  * License:           MIT
@@ -32,7 +32,7 @@ if (version_compare(PHP_VERSION, '8.1', '<')) {
     );
 }
 
-const VERSION = '1.2.17';
+const VERSION = '1.2.18';
 require_once __DIR__ . '/includes/class-backend-profile.php';
 
 final class Plugin
@@ -121,6 +121,7 @@ final class Plugin
     private function includes(): void
     {
         require_once SMARTCLOUD_STATIC_PUBLISHER_PATH . 'includes/class-backend-profile.php';
+        require_once SMARTCLOUD_STATIC_PUBLISHER_PATH . 'includes/class-config-rebuild-admin.php';
 
         if (file_exists(SMARTCLOUD_STATIC_PUBLISHER_PATH . 'hub-loader.php')) {
             require_once SMARTCLOUD_STATIC_PUBLISHER_PATH . 'hub-loader.php';
@@ -151,6 +152,7 @@ final class Plugin
 
     public function registerRestRoutes(): void
     {
+        (new ConfigRebuildAdmin($this))->registerRoutes();
         register_rest_route(self::REST_NAMESPACE, '/backend-profile-binding', array(
             'methods' => 'GET',
             'permission_callback' => array($this, 'canReadBackendProfileBinding'),
@@ -648,16 +650,16 @@ final class Plugin
      *
      * @return array<string, mixed>|\WP_Error
      */
-    public function enqueueStandardJob(array $data, string $actorSource = 'wp-admin', ?int $actorUserId = null): array|\WP_Error
+    public function enqueueStandardJob(array $data, string $actorSource = 'wp-admin', ?int $actorUserId = null, ?string $restartConfigRebuild = null): array|\WP_Error
     {
         try {
-            return $this->withQueueMutationLock(fn() => $this->enqueueStandardJobLocked($data, $actorSource, $actorUserId));
+            return $this->withQueueMutationLock(fn() => $this->enqueueStandardJobLocked($data, $actorSource, $actorUserId, $restartConfigRebuild));
         } catch (\Throwable $error) {
             return new \WP_Error('publisher_queue_busy', __('Publishing configuration or queue is busy. Try again shortly.', 'smartcloud-static-publisher'), array('status' => 409));
         }
     }
 
-    private function enqueueStandardJobLocked(array $data, string $actorSource, ?int $actorUserId): array|\WP_Error
+    private function enqueueStandardJobLocked(array $data, string $actorSource, ?int $actorUserId, ?string $restartConfigRebuild = null): array|\WP_Error
     {
         $command = isset($data['command']) ? sanitize_text_field((string) $data['command']) : '';
         $allowedCommands = array('publish', 'crawl', 'deploy', 'invalidate', 'retry-timeouts', 'url', 'content-sync');
@@ -667,6 +669,22 @@ final class Plugin
                 __('Invalid command.', 'smartcloud-static-publisher'),
                 array('status' => 400)
             );
+        }
+
+        // Recovery is authorized by the preview-bound admin endpoint, never by
+        // an arbitrary flag in a standard REST or Ability enqueue payload.
+        if (array_key_exists('restartConfigRebuild', $data)) {
+            return new \WP_Error('publisher_rebuild_confirmation_required', __('Review and confirm configuration rebuild recovery first.', 'smartcloud-static-publisher'), array('status' => 400));
+        }
+        if ($restartConfigRebuild !== null) {
+            $saved = $this->getConfig();
+            $profile = BackendProfile::context();
+            if (!preg_match('/^[a-f0-9]{64}$/D', $restartConfigRebuild) || $command !== 'publish' || ($data['crawlMode'] ?? '') !== 'full' || !$profile || empty($profile['stateNamespace']) || (int) ($saved['maxPages'] ?? 0) !== 0) {
+                return new \WP_Error('publisher_rebuild_full_required', __('Recovery requires an unlimited full publish in the current backend profile.', 'smartcloud-static-publisher'), array('status' => 409));
+            }
+            foreach (array('render', 'rewrite', 'deploy') as $operation) {
+                if (($saved['remoteWorkers'][$operation]['enabled'] ?? false) !== true) return new \WP_Error('publisher_rebuild_workers_required', __('Enable all Lambda processing phases before restarting the configuration rebuild.', 'smartcloud-static-publisher'), array('status' => 409));
+            }
         }
 
         if (array_key_exists('refreshAssets', $data) && !is_bool($data['refreshAssets'])) {
@@ -792,6 +810,9 @@ final class Plugin
         }
         if ($refreshAssets) {
             $job['refreshAssets'] = true;
+        }
+        if ($restartConfigRebuild !== null) {
+            $job['restartConfigRebuild'] = $restartConfigRebuild;
         }
         if (isset($runtimeConfig['backendProfile'])) {
             $job['backendProfile'] = $runtimeConfig['backendProfile'];
@@ -4789,6 +4810,10 @@ final class Plugin
             $crawlArgs .= ' --refresh-assets';
         }
 
+        if ($command === 'publish' && $crawlMode === 'full' && is_string($job['restartConfigRebuild'] ?? null) && preg_match('/^[a-f0-9]{64}$/D', $job['restartConfigRebuild'])) {
+            $crawlArgs .= ' --restart-config-rebuild ' . escapeshellarg($job['restartConfigRebuild']);
+        }
+
         $crawlCommand = 'PUBLISHER_CONFIG=./publisher.config.json npx @smart-cloud/publisher-exporter crawl' . $crawlArgs;
         $deployCommand = 'PUBLISHER_CONFIG=./publisher.config.json npx @smart-cloud/publisher-exporter deploy' . $deploymentArgs;
         $invalidateCommand = 'PUBLISHER_CONFIG=./publisher.config.json npx @smart-cloud/publisher-exporter invalidate' . $deploymentArgs;
@@ -4840,6 +4865,9 @@ final class Plugin
         }
 
         $prefix = '$env:PUBLISHER_CONFIG="./publisher.config.json"; ';
+        if ($command === 'publish' && $crawlMode === 'full' && is_string($job['restartConfigRebuild'] ?? null) && preg_match('/^[a-f0-9]{64}$/D', $job['restartConfigRebuild'])) {
+            $crawlArgs .= ' --restart-config-rebuild ' . $this->quotePowerShellArgument($job['restartConfigRebuild']);
+        }
         $crawlCommand = $prefix . 'npx @smart-cloud/publisher-exporter crawl' . $crawlArgs;
         $deployCommand = $prefix . 'npx @smart-cloud/publisher-exporter deploy' . $deploymentArgs;
         $invalidateCommand = $prefix . 'npx @smart-cloud/publisher-exporter invalidate' . $deploymentArgs;

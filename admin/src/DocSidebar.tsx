@@ -766,6 +766,10 @@ const pages = {
         )}
       </Text>
 
+      <Title order={3} mt="md" id="job-config-rebuild">{__("Restart an interrupted configuration rebuild", TEXT_DOMAIN)}</Title>
+      <Text>{__("Restart full publish abandons the interrupted partial rebuild while retaining its backup. It queues a fresh full crawl and publish using the latest saved settings; unsaved edits are not saved. Deployment remains blocked until the full publish succeeds. No manual SSH or S3 deletion is needed.", TEXT_DOMAIN)}</Text>
+      <Text mt="xs">{__("Recovery applies only to the current backend profile and binding. Stop active jobs and clear the queue first if requested by the status. The exporter must advertise the config-rebuild-restart-v1 heartbeat capability. The fresh full run requires maxPages 0 and the full Lambda configuration. Other profiles and their rebuild safeguards are unaffected.", TEXT_DOMAIN)}</Text>
+
       <Title order={3} mt="md" id="job-refresh-assets">
         <span className="highlightable">
           {__("Download assets again for this job", TEXT_DOMAIN)}
