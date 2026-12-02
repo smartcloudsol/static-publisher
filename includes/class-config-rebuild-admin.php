@@ -103,13 +103,21 @@ final class ConfigRebuildAdmin
                 // Native advisory locks coordinate with the exporter across PHP and Node processes.
                 // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
                 $handle = fopen($name, 'c');
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Release the native handle on lock failure.
                 if (!$handle || !flock($handle, LOCK_EX | LOCK_NB)) { if ($handle) fclose($handle); throw new \RuntimeException('Operation busy'); }
                 $locks[] = $handle;
             }
             return $locks;
         } catch (\Throwable $e) { $this->unlock($locks); throw $e; }
     }
-    private function unlock(array $locks): void { foreach ($locks as $handle) { flock($handle, LOCK_UN); fclose($handle); } }
+    private function unlock(array $locks): void
+    {
+        foreach ($locks as $handle) {
+            flock($handle, LOCK_UN);
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the native handle after unlocking.
+            fclose($handle);
+        }
+    }
     /** Coordinate queue read/write with the Node runner's exclusive-create lock. */
     private function acquireRunnerQueueLock(array $state): array
     {
@@ -123,6 +131,7 @@ final class ConfigRebuildAdmin
         $stat = fstat($handle);
         $payload = wp_json_encode(array('pid' => getmypid(), 'createdAt' => gmdate('c'), 'token' => $token));
         try {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Write to the exclusively created lock inode.
             if (!is_array($stat) || !is_string($payload) || fwrite($handle, $payload) !== strlen($payload) || !fflush($handle)) throw new \RuntimeException('Queue lock failed');
             return array('path' => $path, 'handle' => $handle, 'stat' => $stat, 'payload' => $payload);
         } catch (\Throwable $e) {
@@ -141,6 +150,7 @@ final class ConfigRebuildAdmin
             // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
             @unlink($path);
         }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Release the native queue-lock handle.
         fclose($lock['handle']);
     }
     private function token(array $state, int $expiry): string
