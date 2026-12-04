@@ -85,6 +85,7 @@ namespace SmartCloud\WPSuite\StaticPublisher {
     \job_ability_expect(!$abilities->authorizeComposerTool(true, JobAbilities::GET_CONFIG_ABILITY, array(), $builder('OPEN', array('composer.site.build'))), 'Open mode cannot read configuration.');
     \job_ability_expect(!$abilities->authorizeComposerTool(true, 'smartcloud-static-publisher-get-config', array(), $builder('PROTECTED', array())), 'The MCP spelling cannot bypass scope enforcement.');
     \job_ability_expect(!$abilities->authorizeComposerTool(true, 'smartcloud-static-publisher-list-targets', array(), $actor('PROTECTED', 'reader')), 'The MCP spelling cannot bypass the Publisher target policy.');
+    \job_ability_expect(!$abilities->authorizeComposerTool(true, 'smartcloud_static_publisher_list_targets', array(), $actor('PROTECTED', 'reader')), 'Underscore tool names enforce the same Publisher target policy.');
     \job_ability_expect($abilities->filterComposerVisibleTools(array(array('name' => 'smartcloud-static-publisher-get-job-status')), $actor('PROTECTED', 'reader')) === array(), 'Reader discovery must hide the MCP job-status tool.');
 
     foreach (array('crawl', 'deploy') as $job) {

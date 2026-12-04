@@ -951,6 +951,7 @@ final class JobAbilities
 
     private static function composerAbilityName(string $name): string
     {
+        $name = strtolower(str_replace('_', '-', $name));
         $mcpPrefix = self::CATEGORY . '-';
         return str_starts_with($name, $mcpPrefix)
             ? self::CATEGORY . '/' . substr($name, strlen($mcpPrefix))
