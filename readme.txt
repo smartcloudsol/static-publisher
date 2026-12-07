@@ -4,7 +4,7 @@ Tags: static site, playwright, s3, cloudfront, export
 Requires at least: 6.9
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.2.21
+Stable tag: 1.2.22
 License: MIT
 License URI: https://mit-license.org/
 Text Domain: smartcloud-static-publisher
@@ -525,6 +525,9 @@ SmartCloud Static Publisher is shipped to WordPress.org as a pre-built distribut
 Build steps and development notes are documented in the repository README.
 
 == Changelog ==
+
+= 1.2.22 =
+* Update WP Suite Hub to 2.7.18 so Shared knowledge audiences works with an empty Commerce feature mapping.
 
 = 1.2.21 =
 * Update the bundled WP Suite Hub.
