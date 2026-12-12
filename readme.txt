@@ -4,7 +4,7 @@ Tags: static site, playwright, s3, cloudfront, export
 Requires at least: 6.9
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.2.23
+Stable tag: 1.2.25
 License: MIT
 License URI: https://mit-license.org/
 Text Domain: smartcloud-static-publisher
@@ -526,6 +526,12 @@ Build steps and development notes are documented in the repository README.
 
 == Changelog ==
 
+= 1.2.25 =
+* Update destination validation for managed preview publishing. Standard publishing settings are unchanged.
+
+= 1.2.24 =
+* Update the bundled WP Suite Hub to 2.7.20 with revised Admin MCP permissions and help.
+
 = 1.2.23 =
 * Update the shared WP Suite Hub with category controls for the Public Flow catalog.
 
@@ -781,6 +787,12 @@ Build steps and development notes are documented in the repository README.
 Full operator guidance for older releases is preserved in the public [historical upgrade archive](https://github.com/smartcloudsol/static-publisher/blob/main/CHANGELOG-HISTORY.md).
 
 == Upgrade Notice ==
+
+= 1.2.25 =
+No configuration changes are required for standard publishing.
+
+= 1.2.24 =
+Update alongside other WP Suite plugins to keep the shared Admin MCP settings consistent.
 
 = 1.2.11 =
 Updates the shared WP Suite Hub for more reliable passkey MFA status and preserves existing authenticator preferences. Republish your static site to apply the updated sign-in experience.

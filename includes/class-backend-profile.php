@@ -70,6 +70,7 @@ final class BackendProfile
             if ($context['id'] === 'production' && $api === 'https://api-prod.wpsuite.io') $expected = 'https://prod.wpsuite.io';
             elseif ($context['id'] === 'production' && $api !== 'https://api.wpsuite.io') throw new \RuntimeException('Invalid replacement backend API.');
             elseif ($context['id'] === 'development' && $api !== 'https://api-dev.wpsuite.io') throw new \RuntimeException('Invalid replacement backend API.');
+            if ($context['id'] === 'development') $expected = 'https://preview.wpsuite.io';
             $target = self::targetShape($config);
             if ($target['s3']['region'] === '') throw new \RuntimeException('Configure the publishing region for this backend profile first.');
         }

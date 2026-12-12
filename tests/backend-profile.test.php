@@ -107,6 +107,17 @@ namespace {
     $configuredContexts = [$context];
     $target = ['targetOrigin' => 'https://prod.wpsuite.io', 's3' => ['bucket' => 'preview', 'prefix' => 'www', 'region' => 'us-east-1'], 'cloudFront' => ['distributionId' => 'PREVIEW']];
     $class::assertTarget($target);
+    $preview = array_replace($target, ['targetOrigin' => 'https://preview.wpsuite.io']);
+    try { $class::assertTarget($preview); throw new RuntimeException('Production accepted the DEV origin'); }
+    catch (RuntimeException $error) { check(str_contains($error->getMessage(), 'does not match'), 'Production rejects preview'); }
+    $GLOBALS['profile'] = array_replace($context, ['id' => 'development', 'namespace' => 'development', 'stateNamespace' => 'development/bindings/2',
+        'identity' => ['workspaceApiMode' => 'workspace', 'foundationApiBaseUrl' => 'https://api-dev.wpsuite.io']]);
+    $class::assertTarget($preview);
+    foreach (['https://staging.wpsuite.io', 'https://wpsuite.io', 'https://preview.wpsuite.io.example'] as $wrong) {
+        try { $class::assertTarget(array_replace($preview, ['targetOrigin' => $wrong])); throw new RuntimeException('Incorrect DEV destination accepted'); }
+        catch (RuntimeException $error) { check(str_contains($error->getMessage(), 'does not match'), 'DEV requires exact preview origin'); }
+    }
+    $GLOBALS['profile'] = $context;
     try { $class::assertRunnerReady(); throw new RuntimeException('v1 runner authorized v2'); }
     catch (RuntimeException $error) { check(str_contains($error->getMessage(), 'compatible'), 'v2 requires distinct runner'); }
     $v2 = $uploadsRoot . '/smartcloud-static-publisher/backend-profiles/v2'; mkdir($v2, 0700, true);
